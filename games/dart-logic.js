@@ -1,7 +1,8 @@
 // Reine Logik ohne Browser: Punkte und Wurferkennung. Hier wird feinjustiert.
 export const TUNE = {
   closed: .42,     // Daumen-Zeigefinger-Abstand / Handfläche: darunter = Pfeil gehalten
-  open: .62,       // darüber = losgelassen
+  open: .7,        // darüber = losgelassen
+  openMs: 60,      // so lange müssen die Finger durchgehend offen sein (Wackler der Erkennung zählen nicht)
   holdMs: 300,     // so lange muss der Pfeil gehalten sein, bevor ein Wurf zählt
   smooth: .35,     // 0..1, höher = Zielkreuz reagiert schneller, zittert mehr
   gain: 2.6,       // Handweg im Kamerabild -> Weg auf der Scheibe
@@ -31,7 +32,7 @@ const d3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 
 export class ThrowTracker {
   constructor(real) { this.real = real; this.reset(); }
-  reset() { this.hist = []; this.aim = null; this.anchor = null; this.held = 0; this.openN = 0; this.closedN = 0; this.peak = 0; this.peakT = 0; this.power = 0; this.ratio = 1; this.seen = 0; this.needOpen = false; }
+  reset() { this.hist = []; this.rs = []; this.aim = null; this.anchor = null; this.held = 0; this.openN = 0; this.openT = 0; this.closedN = 0; this.peak = 0; this.peakT = 0; this.power = 0; this.ratio = 1; this.seen = 0; }
 
   // lm: Bildkoordinaten 0..1, world: Meter, aspect: Breite/Höhe. Liefert { state, aim, thrown? }
   update(lm, world, aspect, t) {
@@ -43,7 +44,11 @@ export class ThrowTracker {
     const d2 = (a, b) => Math.hypot((a.x - b.x) * aspect, a.y - b.y);
     const size = Math.max(d2(lm[0], lm[9]), d2(lm[5], lm[17]) * 1.3, .01);
     const px = 1 - (lm[4].x + lm[8].x) / 2, py = (lm[4].y + lm[8].y) / 2; // gespiegelt
-    this.ratio = d3(world[4], world[8]) / Math.max(d3(world[0], world[9]), .01);
+    // Median der letzten drei Messungen: ein einzelner Ausreißer zählt nicht
+    this.rs.push(d3(world[4], world[8]) / Math.max(d3(world[0], world[9]), .01));
+    if (this.rs.length > 3) this.rs.shift();
+    this.ratio = [...this.rs].sort((a, b) => a - b)[this.rs.length >> 1];
+    const open = this.ratio > TUNE.open;
 
     const raw = { x: (px - .5) * TUNE.gain * Math.max(aspect, .75), y: (py - .5) * TUNE.gain };
     const cl = v => Math.max(-1.25, Math.min(1.25, v));
@@ -56,16 +61,18 @@ export class ThrowTracker {
     const h = this.hist[0], dt = (t - h.t) / 1000;
     this.power = dt > .03 ? Math.max(0, Math.log(size / h.size) / dt) + .3 * Math.hypot(px * aspect - h.x, py - h.y) / size / dt : 0;
     if (this.power > this.peak || t - this.peakT > 450) { this.peak = this.power; this.peakT = t; }
-    if (this.power < TUNE.calm || !this.anchor) this.anchor = { ...this.aim };
+    // Während die Finger aufgehen, bleibt das gemerkte Ziel stehen (die Hand schwingt nach)
+    if (!this.anchor || (this.power < TUNE.calm && !(this.held && open))) this.anchor = { ...this.aim };
 
+    if (!open) this.openN = 0;
     if (this.ratio < TUNE.closed) {
-      this.openN = 0; this.closedN++;
-      if (!this.held && this.closedN >= 2 && !this.needOpen) { this.held = t; this.peak = 0; this.peakT = t; }
-    } else if (this.ratio > TUNE.open) {
-      this.closedN = 0; this.openN++;
-      this.needOpen = false;
-      if (this.held && this.openN >= 2) {
-        const long = t - this.held >= TUNE.holdMs, peak = this.peak;
+      this.closedN++;
+      if (!this.held && this.closedN >= 2) { this.held = t; this.peak = 0; this.peakT = t; }
+    } else if (open) {
+      this.closedN = 0;
+      if (!this.openN++) this.openT = t;
+      if (this.held && this.openN >= 2 && t - this.openT >= TUNE.openMs) {
+        const long = this.openT - this.held >= TUNE.holdMs, peak = this.peak;
         this.held = 0;
         if (long && (!this.real || peak >= TUNE.minThrow)) return { state: 'open', aim: this.anchor, thrown: { ...this.anchor, power: peak } };
         if (long) return { state: 'weak', aim: this.aim };
